@@ -1,0 +1,29 @@
+services:
+  - type: web
+    name: algoscout-auth
+    runtime: python
+    plan: free # switch to starter if you ever want it always-on without pings
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.3
+      - key: ISSUER_URL # https://algoscout-auth.onrender.com (no trailing slash)
+        sync: false
+      - key: DATABASE_URL # connection string of the USER Supabase project
+        sync: false
+      - key: AUTH_PRIVATE_KEY # output of gen_key.py
+        sync: false
+      - key: ALLOWED_ORIGINS # comma separated, e.g. https://www.algoscoutai.com,http://localhost:5173
+        sync: false
+      - key: FRONTEND_URL # e.g. https://www.algoscoutai.com
+        sync: false
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: GOOGLE_CLIENT_SECRET
+        sync: false
+      - key: RESEND_API_KEY
+        sync: false
+      - key: MAIL_FROM
+        sync: false

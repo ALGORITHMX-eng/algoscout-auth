@@ -1,0 +1,506 @@
+import asyncio
+import base64
+import hashlib
+import logging
+import os
+import secrets
+import time
+import uuid
+from collections import defaultdict, deque
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+
+import asyncpg
+import bcrypt
+import httpx
+import jwt
+from argon2 import PasswordHasher
+from argon2.exceptions import InvalidHashError, VerifyMismatchError
+from cryptography.hazmat.primitives import serialization
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import RedirectResponse
+from pydantic import BaseModel, EmailStr
+
+log = logging.getLogger("algoscout-auth")
+
+# ---------- config ----------
+ISSUER = os.environ["ISSUER_URL"].rstrip("/")  # e.g. https://algoscout-auth.onrender.com
+DATABASE_URL = os.environ["DATABASE_URL"]  # USER Supabase project connection string (pooler is fine)
+PRIVATE_KEY_PEM = os.environ["AUTH_PRIVATE_KEY"].replace("\\n", "\n")
+ALLOWED_ORIGINS = [o.strip() for o in os.environ.get("ALLOWED_ORIGINS", "").split(",") if o.strip()]
+FRONTEND_URL = os.environ.get("FRONTEND_URL", "").rstrip("/")
+RESEND_API_KEY = os.environ.get("RESEND_API_KEY")
+MAIL_FROM = os.environ.get("MAIL_FROM", "AlgoScout <no-reply@algoscoutai.com>")
+GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID")
+GOOGLE_CLIENT_SECRET = os.environ.get("GOOGLE_CLIENT_SECRET")
+
+ACCESS_TTL = 3600  # seconds
+REFRESH_TTL_DAYS = 30
+REUSE_GRACE_SECONDS = 10  # lets two tabs/devices refresh at the same time without logging out
+MAX_FAILED = 5
+LOCK_MINUTES = 15
+
+# ---------- signing key + JWKS ----------
+_private_key = serialization.load_pem_private_key(PRIVATE_KEY_PEM.encode(), password=None)
+_nums = _private_key.public_key().public_numbers()
+
+
+def _b64u_int(n: int) -> str:
+    raw = n.to_bytes((n.bit_length() + 7) // 8, "big")
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+
+_N, _E = _b64u_int(_nums.n), _b64u_int(_nums.e)
+KID = hashlib.sha256(f"{_N}.{_E}".encode()).hexdigest()[:16]
+JWKS = {"keys": [{"kty": "RSA", "use": "sig", "alg": "RS256", "kid": KID, "n": _N, "e": _E}]}
+
+
+def make_access_token(user_id, email: str) -> str:
+    now = int(time.time())
+    claims = {
+        "iss": ISSUER,
+        "sub": str(user_id),
+        "aud": "authenticated",
+        "role": "authenticated",  # Supabase needs this claim from third-party issuers
+        "email": email,
+        "iat": now,
+        "exp": now + ACCESS_TTL,
+    }
+    return jwt.encode(claims, _private_key, algorithm="RS256", headers={"kid": KID})
+
+
+# ---------- passwords ----------
+ph = PasswordHasher(time_cost=2, memory_cost=32768, parallelism=1)
+DUMMY_HASH = ph.hash("dummy-password-for-timing")
+NO_PASSWORD = "!oauth"  # marker for accounts that only sign in with Google; never matches any password
+
+
+def hash_pw(password: str) -> str:
+    return ph.hash(password)
+
+
+def verify_pw(password: str, stored: str) -> tuple[bool, bool]:
+    """returns (ok, needs_rehash). Handles argon2 (new) and bcrypt (Supabase-imported)."""
+    if stored.startswith("$argon2"):
+        try:
+            ph.verify(stored, password)
+            return True, ph.check_needs_rehash(stored)
+        except (VerifyMismatchError, InvalidHashError):
+            return False, False
+    if stored.startswith("$2"):
+        try:
+            ok = bcrypt.checkpw(password.encode()[:72], stored.encode())
+        except ValueError:
+            ok = False
+        return ok, ok  # upgrade bcrypt -> argon2 on successful login
+    return False, False
+
+
+def check_password(p: str):
+    if len(p) < 8:
+        raise HTTPException(400, "Password should be at least 8 characters")
+    if len(p) > 128:
+        raise HTTPException(400, "Password too long")
+
+
+# ---------- small helpers ----------
+def sha(s: str) -> str:
+    return hashlib.sha256(s.encode()).hexdigest()
+
+
+def new_token() -> str:
+    return secrets.token_urlsafe(48)
+
+
+def client_ip(request: Request) -> str:
+    xff = request.headers.get("x-forwarded-for")
+    return xff.split(",")[0].strip() if xff else (request.client.host if request.client else "unknown")
+
+
+_hits: dict[str, deque] = defaultdict(deque)
+
+
+def rate_limit(key: str, limit: int, window: int):
+    now = time.monotonic()
+    q = _hits[key]
+    while q and now - q[0] > window:
+        q.popleft()
+    if len(q) >= limit:
+        raise HTTPException(429, "Too many requests. Try again later.")
+    q.append(now)
+
+
+def with_params(url: str, **params) -> str:
+    p = urlparse(url)
+    q = dict(parse_qsl(p.query))
+    q.update({k: v for k, v in params.items() if v})
+    return urlunparse(p._replace(query=urlencode(q)))
+
+
+def safe_return_to(value: str) -> str:
+    """Only ever redirect back to one of your own frontend origins."""
+    default = f"{FRONTEND_URL}/algoscout/auth"
+    if not value:
+        return default
+    p = urlparse(value)
+    return value if f"{p.scheme}://{p.netloc}" in ALLOWED_ORIGINS else default
+
+
+async def issue_session(conn, user_id, email: str, family_id=None, full_name=None) -> dict:
+    raw = new_token()
+    await conn.execute(
+        "insert into authx.refresh_tokens (user_id, family_id, token_hash, expires_at) "
+        "values ($1, $2, $3, now() + $4::interval)",
+        user_id, family_id or uuid.uuid4(), sha(raw), timedelta(days=REFRESH_TTL_DAYS),
+    )
+    return {
+        "access_token": make_access_token(user_id, email),
+        "refresh_token": raw,
+        "token_type": "bearer",
+        "expires_in": ACCESS_TTL,
+        "user": {"id": str(user_id), "email": email, "full_name": full_name},
+    }
+
+
+async def send_reset_email(to: str, link: str):
+    if not RESEND_API_KEY:
+        log.warning("RESEND_API_KEY not set, reset link for %s: %s", to, link)
+        return
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            r = await client.post(
+                "https://api.resend.com/emails",
+                headers={"Authorization": f"Bearer {RESEND_API_KEY}"},
+                json={
+                    "from": MAIL_FROM,
+                    "to": [to],
+                    "subject": "Reset your AlgoScout password",
+                    "html": f'<p>Click to reset your password (valid for 1 hour):</p><p><a href="{link}">{link}</a></p>'
+                            "<p>If you did not ask for this, ignore this email.</p>",
+                },
+            )
+            if r.status_code >= 300:
+                log.error("Resend error %s: %s", r.status_code, r.text)
+    except Exception:
+        log.exception("failed to send reset email")
+
+
+# ---------- app ----------
+pool: asyncpg.Pool
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    global pool
+    # statement_cache_size=0 is required when going through Supabase's transaction pooler
+    pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=5, statement_cache_size=0)
+    await pool.execute("delete from authx.refresh_tokens where expires_at < now() - interval '1 day'")
+    await pool.execute("delete from authx.password_resets where expires_at < now() - interval '1 day'")
+    await pool.execute("delete from authx.oauth_states where expires_at < now()")
+    await pool.execute("delete from authx.oauth_codes where expires_at < now()")
+    yield
+    await pool.close()
+
+
+app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=ALLOWED_ORIGINS,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type", "Authorization"],
+)
+
+
+class Creds(BaseModel):
+    email: EmailStr
+    password: str
+
+
+class SignupBody(Creds):
+    full_name: str | None = None
+
+
+class RefreshBody(BaseModel):
+    refresh_token: str
+
+
+class ForgotBody(BaseModel):
+    email: EmailStr
+
+
+class ResetBody(BaseModel):
+    token: str
+    password: str
+
+
+class CodeBody(BaseModel):
+    code: str
+
+
+@app.get("/health")
+async def health():
+    return {"ok": True}
+
+
+# --- OIDC discovery (Supabase reads these) ---
+@app.get("/.well-known/openid-configuration")
+async def discovery():
+    return {
+        "issuer": ISSUER,
+        "jwks_uri": f"{ISSUER}/.well-known/jwks.json",
+        "response_types_supported": ["id_token"],
+        "subject_types_supported": ["public"],
+        "id_token_signing_alg_values_supported": ["RS256"],
+    }
+
+
+@app.get("/.well-known/jwks.json")
+async def jwks():
+    return JWKS
+
+
+# --- email + password ---
+@app.post("/auth/signup")
+async def signup(body: SignupBody, request: Request):
+    rate_limit(f"signup:{client_ip(request)}", 5, 3600)
+    check_password(body.password)
+    email = body.email.lower()
+    full_name = (body.full_name or "").strip()[:120] or None
+    pw_hash = await asyncio.to_thread(hash_pw, body.password)
+    async with pool.acquire() as conn:
+        try:
+            row = await conn.fetchrow(
+                "insert into authx.users (email, password_hash, full_name) values ($1, $2, $3) returning id",
+                email, pw_hash, full_name,
+            )
+        except asyncpg.UniqueViolationError:
+            raise HTTPException(409, "Email already registered")
+        return await issue_session(conn, row["id"], email, full_name=full_name)
+
+
+@app.post("/auth/login")
+async def login(body: Creds, request: Request):
+    email = body.email.lower()
+    rate_limit(f"login-ip:{client_ip(request)}", 20, 300)
+    rate_limit(f"login-email:{email}", 10, 300)
+    async with pool.acquire() as conn:
+        u = await conn.fetchrow(
+            "select id, email, full_name, password_hash, locked_until from authx.users where email = $1", email
+        )
+        if u and u["locked_until"] and u["locked_until"] > datetime.now(timezone.utc):
+            raise HTTPException(429, "Account temporarily locked. Try again later.")
+        ok, rehash = await asyncio.to_thread(
+            verify_pw, body.password, u["password_hash"] if u else DUMMY_HASH
+        )
+        if not u or not ok:
+            if u:
+                await conn.execute(
+                    "update authx.users set failed_attempts = failed_attempts + 1, "
+                    "locked_until = case when failed_attempts + 1 >= $2 then now() + $3::interval "
+                    "else locked_until end where id = $1",
+                    u["id"], MAX_FAILED, timedelta(minutes=LOCK_MINUTES),
+                )
+            raise HTTPException(401, "Invalid email or password")
+        new_hash = await asyncio.to_thread(hash_pw, body.password) if rehash else None
+        await conn.execute(
+            "update authx.users set failed_attempts = 0, locked_until = null, last_login = now(), "
+            "password_hash = coalesce($2, password_hash) where id = $1",
+            u["id"], new_hash,
+        )
+        return await issue_session(conn, u["id"], u["email"], full_name=u["full_name"])
+
+
+@app.post("/auth/refresh")
+async def refresh(body: RefreshBody, request: Request):
+    rate_limit(f"refresh:{client_ip(request)}", 120, 300)
+    now = datetime.now(timezone.utc)
+    session = None
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            t = await conn.fetchrow(
+                "select t.id, t.user_id, t.family_id, t.expires_at, t.revoked_at, u.email, u.full_name "
+                "from authx.refresh_tokens t join authx.users u on u.id = t.user_id "
+                "where t.token_hash = $1 for update of t",
+                sha(body.refresh_token),
+            )
+            if t and t["expires_at"] > now:
+                if t["revoked_at"] is None:
+                    # normal rotation
+                    await conn.execute("update authx.refresh_tokens set revoked_at = now() where id = $1", t["id"])
+                    session = await issue_session(conn, t["user_id"], t["email"], t["family_id"], t["full_name"])
+                elif (now - t["revoked_at"]).total_seconds() <= REUSE_GRACE_SECONDS:
+                    # parallel refresh from another tab/device: allow, do not log anyone out
+                    session = await issue_session(conn, t["user_id"], t["email"], t["family_id"], t["full_name"])
+                else:
+                    # old token replayed after grace: treat as theft, kill the whole family
+                    await conn.execute(
+                        "update authx.refresh_tokens set revoked_at = coalesce(revoked_at, now()) "
+                        "where family_id = $1",
+                        t["family_id"],
+                    )
+    if session is None:
+        raise HTTPException(401, "Invalid or expired session")
+    return session
+
+
+@app.post("/auth/logout")
+async def logout(body: RefreshBody):
+    await pool.execute(
+        "update authx.refresh_tokens set revoked_at = coalesce(revoked_at, now()) "
+        "where family_id = (select family_id from authx.refresh_tokens where token_hash = $1)",
+        sha(body.refresh_token),
+    )
+    return {"ok": True}
+
+
+@app.post("/auth/forgot-password")
+async def forgot_password(body: ForgotBody, request: Request):
+    email = body.email.lower()
+    rate_limit(f"forgot-ip:{client_ip(request)}", 5, 3600)
+    rate_limit(f"forgot-email:{email}", 3, 3600)
+    u = await pool.fetchrow("select id from authx.users where email = $1", email)
+    if u:
+        raw = new_token()
+        await pool.execute(
+            "insert into authx.password_resets (user_id, token_hash, expires_at) "
+            "values ($1, $2, now() + interval '1 hour')",
+            u["id"], sha(raw),
+        )
+        # lands on your existing Auth page, which shows the "Set a new password" step
+        await send_reset_email(email, f"{FRONTEND_URL}/algoscout/auth?reset=1&token={raw}")
+    return {"ok": True}  # same answer whether the email exists or not
+
+
+@app.post("/auth/reset-password")
+async def reset_password(body: ResetBody, request: Request):
+    rate_limit(f"reset:{client_ip(request)}", 10, 3600)
+    check_password(body.password)
+    new_hash = await asyncio.to_thread(hash_pw, body.password)
+    async with pool.acquire() as conn, conn.transaction():
+        r = await conn.fetchrow(
+            "update authx.password_resets set used_at = now() "
+            "where token_hash = $1 and used_at is null and expires_at > now() returning user_id",
+            sha(body.token),
+        )
+        if not r:
+            raise HTTPException(400, "Invalid or expired reset link")
+        u = await conn.fetchrow(
+            "update authx.users set password_hash = $2, failed_attempts = 0, locked_until = null, "
+            "email_verified = true where id = $1 returning id, email, full_name",
+            r["user_id"], new_hash,
+        )
+        await conn.execute(
+            "update authx.refresh_tokens set revoked_at = coalesce(revoked_at, now()) where user_id = $1",
+            r["user_id"],
+        )
+        # like Supabase's recovery flow: after setting the new password the user is signed in
+        return await issue_session(conn, u["id"], u["email"], full_name=u["full_name"])
+
+
+# --- Google sign-in (authorization code flow, handled here, never in the browser) ---
+@app.get("/auth/google/start")
+async def google_start(request: Request, return_to: str = ""):
+    if not GOOGLE_CLIENT_ID or not GOOGLE_CLIENT_SECRET:
+        raise HTTPException(503, "Google sign-in is not configured")
+    rate_limit(f"google-start:{client_ip(request)}", 30, 300)
+    state = new_token()
+    await pool.execute(
+        "insert into authx.oauth_states (state_hash, return_to, expires_at) values ($1, $2, now() + interval '10 minutes')",
+        sha(state), safe_return_to(return_to),
+    )
+    params = {
+        "client_id": GOOGLE_CLIENT_ID,
+        "redirect_uri": f"{ISSUER}/auth/google/callback",
+        "response_type": "code",
+        "scope": "openid email profile",
+        "state": state,
+        "prompt": "select_account",
+    }
+    return RedirectResponse("https://accounts.google.com/o/oauth2/v2/auth?" + urlencode(params), status_code=302)
+
+
+async def google_identity(code: str) -> dict | None:
+    async with httpx.AsyncClient(timeout=10) as client:
+        r = await client.post(
+            "https://oauth2.googleapis.com/token",
+            data={
+                "code": code,
+                "client_id": GOOGLE_CLIENT_ID,
+                "client_secret": GOOGLE_CLIENT_SECRET,
+                "redirect_uri": f"{ISSUER}/auth/google/callback",
+                "grant_type": "authorization_code",
+            },
+        )
+    if r.status_code != 200:
+        log.error("Google token exchange failed: %s %s", r.status_code, r.text)
+        return None
+    # The id_token came straight from Google's token endpoint over TLS, so no signature check is needed;
+    # we still check who it is for and that the email is verified.
+    claims = jwt.decode(r.json().get("id_token", ""), options={"verify_signature": False})
+    if (
+        claims.get("aud") != GOOGLE_CLIENT_ID
+        or claims.get("iss") not in ("https://accounts.google.com", "accounts.google.com")
+        or not claims.get("email")
+        or not claims.get("email_verified")
+    ):
+        return None
+    return claims
+
+
+@app.get("/auth/google/callback")
+async def google_callback(code: str = "", state: str = "", error: str = ""):
+    st = await pool.fetchrow(
+        "delete from authx.oauth_states where state_hash = $1 and expires_at > now() returning return_to", sha(state)
+    )
+    if not st:
+        raise HTTPException(400, "Invalid or expired sign-in attempt")
+    back = st["return_to"]
+    if error or not code:
+        return RedirectResponse(with_params(back, oauth_error="cancelled"), status_code=302)
+    claims = await google_identity(code)
+    if not claims:
+        return RedirectResponse(with_params(back, oauth_error="failed"), status_code=302)
+
+    email = claims["email"].lower()
+    name = (claims.get("name") or "").strip()[:120] or None
+    async with pool.acquire() as conn, conn.transaction():
+        u = await conn.fetchrow("select id, email_verified from authx.users where email = $1", email)
+        if u is None:
+            uid = (await conn.fetchrow(
+                "insert into authx.users (email, password_hash, full_name, email_verified) "
+                "values ($1, $2, $3, true) returning id",
+                email, NO_PASSWORD, name,
+            ))["id"]
+        else:
+            uid = u["id"]
+            await conn.execute("update authx.users set full_name = coalesce(full_name, $2) where id = $1", uid, name)
+            if not u["email_verified"]:
+                # Nobody proved they own this mailbox when the password account was made. Google just proved it,
+                # so drop the old password and sessions (stops someone pre-registering your email).
+                await conn.execute(
+                    "update authx.users set password_hash = $2, email_verified = true where id = $1", uid, NO_PASSWORD
+                )
+                await conn.execute(
+                    "update authx.refresh_tokens set revoked_at = coalesce(revoked_at, now()) where user_id = $1", uid
+                )
+        one_time = new_token()
+        await conn.execute(
+            "insert into authx.oauth_codes (code_hash, user_id, expires_at) values ($1, $2, now() + interval '2 minutes')",
+            sha(one_time), uid,
+        )
+    return RedirectResponse(with_params(back, oauth_code=one_time), status_code=302)
+
+
+@app.post("/auth/oauth/exchange")
+async def oauth_exchange(body: CodeBody, request: Request):
+    rate_limit(f"oauth-exchange:{client_ip(request)}", 30, 300)
+    async with pool.acquire() as conn, conn.transaction():
+        r = await conn.fetchrow(
+            "delete from authx.oauth_codes where code_hash = $1 and expires_at > now() returning user_id", sha(body.code)
+        )
+        if not r:
+            raise HTTPException(401, "Invalid or expired code")
+        u = await conn.fetchrow("select id, email, full_name from authx.users where id = $1", r["user_id"])
+        return await issue_session(conn, u["id"], u["email"], full_name=u["full_name"])
