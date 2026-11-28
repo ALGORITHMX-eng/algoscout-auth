@@ -504,3 +504,25 @@ async def oauth_exchange(body: CodeBody, request: Request):
             raise HTTPException(401, "Invalid or expired code")
         u = await conn.fetchrow("select id, email, full_name from authx.users where id = $1", r["user_id"])
         return await issue_session(conn, u["id"], u["email"], full_name=u["full_name"])
+
+# --- account deletion: called by the delete-account edge function with the user's own token ---
+def _user_from_bearer(request: Request) -> dict:
+    header = request.headers.get("authorization", "")
+    token = header[7:].strip() if header.lower().startswith("bearer ") else ""
+    if not token:
+        raise HTTPException(401, "Not signed in")
+    try:
+        return jwt.decode(
+            token, _private_key.public_key(), algorithms=["RS256"], issuer=ISSUER, audience="authenticated"
+        )
+    except jwt.PyJWTError:
+        raise HTTPException(401, "Invalid or expired session")
+
+
+@app.post("/auth/delete-account")
+async def delete_account(request: Request):
+    claims = _user_from_bearer(request)
+    rate_limit(f"delete:{client_ip(request)}", 5, 3600)
+    # refresh_tokens and password_resets go with the user (on delete cascade)
+    await pool.execute("delete from authx.users where id = $1", uuid.UUID(claims["sub"]))
+    return {"ok": True}
