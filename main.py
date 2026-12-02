@@ -21,7 +21,7 @@ from cryptography.hazmat.primitives import serialization
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel, EmailStr, Field
 
 log = logging.getLogger("algoscout-auth")
 
@@ -526,3 +526,48 @@ async def delete_account(request: Request):
     # refresh_tokens and password_resets go with the user (on delete cascade)
     await pool.execute("delete from authx.users where id = $1", uuid.UUID(claims["sub"]))
     return {"ok": True}
+
+
+# --- swipe log: packed batches, pseudonymous ---
+class BatchItem(BaseModel):
+    j: str = Field(min_length=1, max_length=128)     # job hash, swapped for a number below
+    m: int = Field(ge=0, le=2_147_483_647)           # packed: action, reasons, score, slot, dwell
+
+
+class BatchIn(BaseModel):
+    id: uuid.UUID                                    # the phone's batch id: a retry is ignored
+    items: list[BatchItem] = Field(default_factory=list, max_length=60)
+    shown: list[str] = Field(default_factory=list, max_length=300)
+
+
+@app.post("/events")
+async def post_events(body: BatchIn, request: Request):
+    claims = _user_from_bearer(request)
+    uid = uuid.UUID(claims["sub"])
+    rate_limit(f"events:{uid}", 120, 300)
+    if not body.items and not body.shown:
+        return {"ok": True, "stored": 0}
+    day = (datetime.now(timezone.utc).date() - datetime(2026, 1, 1).date()).days
+    hashes = list({i.j for i in body.items} | set(body.shown))
+    async with pool.acquire() as conn, conn.transaction():
+        u = await conn.fetchrow("select user_no, is_test from authx.users where id = $1", uid)
+        if u is None:
+            raise HTTPException(401, "Unknown user")
+        nos = {
+            r["hash"]: r["no"]
+            for r in await conn.fetch("select hash, no from analytics.job_ids where hash = any($1::text[])", hashes)
+        }
+        missing = [h for h in hashes if h not in nos]
+        if missing:  # only hashes never seen before get a new number
+            await conn.execute(
+                "insert into analytics.job_ids (hash) select unnest($1::text[]) on conflict (hash) do nothing", missing
+            )
+            for r in await conn.fetch("select hash, no from analytics.job_ids where hash = any($1::text[])", missing):
+                nos[r["hash"]] = r["no"]
+        await conn.execute(
+            "insert into analytics.swipe_batches (batch_id, user_no, day, is_test, n, jobs, meta, shown) "
+            "values ($1, $2, $3, $4, $5, $6, $7, $8) on conflict (batch_id) do nothing",
+            body.id, u["user_no"], day, u["is_test"], len(body.items),
+            [nos[i.j] for i in body.items], [i.m for i in body.items], [nos[h] for h in body.shown],
+        )
+    return {"ok": True, "stored": len(body.items)}
