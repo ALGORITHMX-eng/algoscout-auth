@@ -200,7 +200,10 @@ async def lifespan(_: FastAPI):
     await pool.execute("delete from authx.password_resets where expires_at < now() - interval '1 day'")
     await pool.execute("delete from authx.oauth_states where expires_at < now()")
     await pool.execute("delete from authx.oauth_codes where expires_at < now()")
+    flusher = asyncio.create_task(_flusher())
     yield
+    flusher.cancel()
+    await _flush_all("shutdown")
     await pool.close()
 
 
@@ -528,16 +531,104 @@ async def delete_account(request: Request):
     return {"ok": True}
 
 
-# --- swipe log: packed batches, pseudonymous ---
+# --- swipe log: Render holds each user's swipes, then writes ONE packed row at 20 swipes or at midnight (UTC) ---
+from array import array
+
+FLUSH_AT = 20
+MAX_AGE_HOURS = float(os.environ.get("SWIPE_MAX_AGE_HOURS", "0"))  # 0 = off: only 20 swipes or midnight
+
+
 class BatchItem(BaseModel):
     j: str = Field(min_length=1, max_length=128)     # job hash, swapped for a number below
-    m: int = Field(ge=0, le=2_147_483_647)           # packed: action, reasons, score, slot, dwell
+    m: int = Field(ge=0, le=2_147_483_647)           # packed: action, reasons, score, slot, seconds
 
 
 class BatchIn(BaseModel):
-    id: uuid.UUID                                    # the phone's batch id: a retry is ignored
+    id: uuid.UUID                                    # the phone's send id: a retry is ignored
     items: list[BatchItem] = Field(default_factory=list, max_length=60)
     shown: list[str] = Field(default_factory=list, max_length=300)
+
+
+class _Buf:
+    __slots__ = ("user_no", "is_test", "day", "born", "jobs", "meta", "shown")
+
+    def __init__(self, user_no: int, is_test: bool, day: int):
+        self.user_no, self.is_test, self.day, self.born = user_no, is_test, day, time.time()
+        self.jobs, self.meta, self.shown = array("i"), array("i"), array("i")
+
+
+_buffers: dict[uuid.UUID, _Buf] = {}
+_users: dict[uuid.UUID, tuple[int, bool, float]] = {}   # account id -> (user_no, is_test, fetched_at)
+_job_no: dict[str, int] = {}                            # job hash -> job number (cache)
+_seen_ids: dict[uuid.UUID, None] = {}                   # recent phone send ids
+_buf_lock = asyncio.Lock()
+_INSERT = (
+    "insert into analytics.swipe_batches (batch_id, user_no, day, is_test, n, jobs, meta, shown) "
+    "values ($1, $2, $3, $4, $5, $6, $7, $8)"
+)
+
+
+def _day() -> int:
+    return (datetime.now(timezone.utc).date() - datetime(2026, 1, 1).date()).days
+
+
+async def _restore(uid: uuid.UUID, b: _Buf) -> None:
+    # a failed write goes back into memory so the next run retries it
+    async with _buf_lock:
+        cur = _buffers.get(uid)
+        if cur is not None:  # the user swiped again meanwhile: merge, the older day wins
+            b.jobs.extend(cur.jobs)
+            b.meta.extend(cur.meta)
+            b.shown.extend(cur.shown)
+        _buffers[uid] = b
+
+
+async def _persist(items: list[tuple[uuid.UUID, _Buf]]) -> tuple[int, int]:
+    """Writes the buffers it is given, 1000 rows per call. A chunk that fails goes back into memory."""
+    written = failed = 0
+    items = [(u, b) for u, b in items if b.jobs or b.shown]
+    for k in range(0, len(items), 1000):
+        chunk = items[k:k + 1000]
+        try:
+            await pool.executemany(
+                _INSERT,
+                [(uuid.uuid4(), b.user_no, b.day, b.is_test, len(b.jobs), list(b.jobs), list(b.meta), list(b.shown))
+                 for _, b in chunk],
+            )
+            written += len(chunk)
+        except Exception:
+            failed += len(chunk)
+            log.exception("swipe write failed; kept in memory for the next run")
+            for u, b in chunk:
+                await _restore(u, b)
+    return written, failed
+
+
+async def _flush_all(reason: str, older_than: float | None = None) -> None:
+    async with _buf_lock:
+        now = time.time()
+        take = [(u, b) for u, b in _buffers.items() if older_than is None or now - b.born >= older_than]
+        for u, _ in take:
+            del _buffers[u]
+    if not take:
+        return
+    written, failed = await _persist(take)
+    print(f"[swipes] {reason} flush: {written} rows written, {failed} failed", flush=True)
+
+
+async def _flusher() -> None:
+    last_day = _day()
+    while True:
+        await asyncio.sleep(60)
+        try:
+            today = _day()
+            if today != last_day:
+                last_day = today
+                await _flush_all("midnight")
+            elif MAX_AGE_HOURS > 0:
+                await _flush_all("age", older_than=MAX_AGE_HOURS * 3600)
+        except Exception:
+            log.exception("swipe flusher failed")
 
 
 @app.post("/events")
@@ -547,27 +638,46 @@ async def post_events(body: BatchIn, request: Request):
     rate_limit(f"events:{uid}", 120, 300)
     if not body.items and not body.shown:
         return {"ok": True, "stored": 0}
-    day = (datetime.now(timezone.utc).date() - datetime(2026, 1, 1).date()).days
-    hashes = list({i.j for i in body.items} | set(body.shown))
-    async with pool.acquire() as conn, conn.transaction():
-        u = await conn.fetchrow("select user_no, is_test from authx.users where id = $1", uid)
+
+    cached = _users.get(uid)
+    if cached is None or time.time() - cached[2] > 600:
+        u = await pool.fetchrow("select user_no, is_test from authx.users where id = $1", uid)
         if u is None:
             raise HTTPException(401, "Unknown user")
-        nos = {
-            r["hash"]: r["no"]
-            for r in await conn.fetch("select hash, no from analytics.job_ids where hash = any($1::text[])", hashes)
-        }
-        missing = [h for h in hashes if h not in nos]
-        if missing:  # only hashes never seen before get a new number
-            await conn.execute(
-                "insert into analytics.job_ids (hash) select unnest($1::text[]) on conflict (hash) do nothing", missing
-            )
-            for r in await conn.fetch("select hash, no from analytics.job_ids where hash = any($1::text[])", missing):
-                nos[r["hash"]] = r["no"]
-        await conn.execute(
-            "insert into analytics.swipe_batches (batch_id, user_no, day, is_test, n, jobs, meta, shown) "
-            "values ($1, $2, $3, $4, $5, $6, $7, $8) on conflict (batch_id) do nothing",
-            body.id, u["user_no"], day, u["is_test"], len(body.items),
-            [nos[i.j] for i in body.items], [i.m for i in body.items], [nos[h] for h in body.shown],
+        cached = (u["user_no"], u["is_test"], time.time())
+        _users[uid] = cached
+    user_no, is_test = cached[0], cached[1]
+
+    if len(_job_no) > 500_000:
+        _job_no.clear()
+    hashes = {i.j for i in body.items} | set(body.shown)
+    missing = [h for h in hashes if h not in _job_no]
+    if missing:
+        await pool.execute(
+            "insert into analytics.job_ids (hash) select unnest($1::text[]) on conflict (hash) do nothing", missing
         )
+        for r in await pool.fetch("select hash, no from analytics.job_ids where hash = any($1::text[])", missing):
+            _job_no[r["hash"]] = r["no"]
+
+    to_write: _Buf | None = None
+    async with _buf_lock:
+        if body.id in _seen_ids:
+            return {"ok": True, "stored": 0, "duplicate": True}
+        b = _buffers.get(uid)
+        if b is None:
+            b = _buffers[uid] = _Buf(user_no, is_test, _day())
+        for i in body.items:
+            b.jobs.append(_job_no[i.j])
+            b.meta.append(i.m)
+        for h in body.shown:
+            if len(b.shown) < 600:
+                b.shown.append(_job_no[h])
+        _seen_ids[body.id] = None
+        if len(_seen_ids) > 50_000:
+            for k in list(_seen_ids)[:10_000]:
+                del _seen_ids[k]
+        if len(b.jobs) >= FLUSH_AT:
+            to_write = _buffers.pop(uid)
+    if to_write is not None:
+        await _persist([(uid, to_write)])
     return {"ok": True, "stored": len(body.items)}
