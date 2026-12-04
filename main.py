@@ -767,3 +767,88 @@ async def save_my_profile(body: ProfileIn, request: Request):
         uid, *vals,
     )
     return {"ok": True}
+
+# --- /me/taps: swipes, bookmarks and status changes. The browser sends actions, Render writes them. ---
+_STATUSES = {"pending", "approved", "rejected"}
+
+
+class TapIn(BaseModel):
+    id: str = Field(min_length=1, max_length=64)
+    kind: str = Field(max_length=32)
+    job_id: str = Field(min_length=1, max_length=128)
+    payload: dict = Field(default_factory=dict)
+
+
+class TapsBody(BaseModel):
+    actions: list[TapIn] = Field(max_length=100)
+
+
+_Q_INTERACTION = (
+    "insert into public.job_interactions (user_id, job_id, status, payload) values ($1, $2, $3, $4::jsonb) "
+    "on conflict (user_id, job_id) do update set status = excluded.status, payload = excluded.payload"
+)
+_Q_HIDE = (
+    "insert into public.job_interactions (user_id, job_id, status, payload, applied_hidden) "
+    "values ($1, $2, 'approved', '{}'::jsonb, true) "
+    "on conflict (user_id, job_id) do update set status = 'approved', payload = '{}'::jsonb, applied_hidden = true"
+)
+_Q_BM_ADD = (
+    "insert into public.bookmarks (user_id, job_id, bookmark_type, deleted_at) values ($1, $2, $3, null) "
+    "on conflict (user_id, job_id) do update set bookmark_type = excluded.bookmark_type, deleted_at = null"
+)
+_Q_BM_DEL = (
+    "insert into public.bookmarks (user_id, job_id, deleted_at) values ($1, $2, now()) "
+    "on conflict (user_id, job_id) do update set deleted_at = now()"
+)
+_Q_EXCLUDE = (
+    "update public.profiles set excluded_companies = case "
+    "when $2::text = any(coalesce(excluded_companies, '{}')) then excluded_companies "
+    "else coalesce(excluded_companies, '{}') || $2::text end where id = $1"
+)
+
+
+async def _apply_tap(conn, uid: uuid.UUID, t: TapIn) -> None:
+    p = t.payload
+    if t.kind == "approve":
+        await conn.execute(_Q_INTERACTION, uid, t.job_id, "approved", "{}")
+    elif t.kind == "reject_skip":
+        await conn.execute(_Q_INTERACTION, uid, t.job_id, "rejected", "{}")
+    elif t.kind == "reject_submit":
+        reasons = [str(r)[:40] for r in (p.get("reasons") or [])][:10]
+        await conn.execute(_Q_INTERACTION, uid, t.job_id, "rejected", _json.dumps({"reasons": reasons}))
+    elif t.kind == "reject_exclude":
+        company = str(p.get("company") or "").strip()[:200]
+        if company:
+            await conn.execute(_Q_EXCLUDE, uid, company)
+        await conn.execute(_Q_INTERACTION, uid, t.job_id, "rejected", _json.dumps({"excluded_company": company}))
+    elif t.kind == "status_update":
+        st = p.get("status") or "pending"
+        if st not in _STATUSES:
+            raise ValueError("bad status")
+        await conn.execute(_Q_INTERACTION, uid, t.job_id, st, "{}")
+    elif t.kind == "applied_hide":
+        await conn.execute(_Q_HIDE, uid, t.job_id)
+    elif t.kind == "bookmark_upsert":
+        bt = p.get("type")
+        await conn.execute(_Q_BM_ADD, uid, t.job_id, bt if bt in ("explore", "later") else None)
+    elif t.kind == "bookmark_delete":
+        await conn.execute(_Q_BM_DEL, uid, t.job_id)
+    else:
+        raise ValueError("unknown kind")
+
+
+@app.post("/me/taps")
+async def post_taps(body: TapsBody, request: Request):
+    uid = uuid.UUID(_user_from_bearer(request)["sub"])
+    rate_limit(f"taps:{uid}", 120, 300)
+    done: list[str] = []
+    failed: list[str] = []
+    async with pool.acquire() as conn:
+        for t in body.actions:
+            try:
+                await _apply_tap(conn, uid, t)
+                done.append(t.id)
+            except Exception:
+                log.exception("tap failed: %s", t.kind)
+                failed.append(t.id)
+    return {"done": done, "failed": failed}
