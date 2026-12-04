@@ -694,3 +694,76 @@ async def post_events(body: BatchIn, request: Request):
     if to_write is not None:
         await _persist([(uid, to_write)])
     return {"ok": True, "stored": len(body.items)}
+
+
+# --- /me/profile: the browser talks to Render, Render talks to Postgres. No user token ever reaches Supabase. ---
+import json as _json
+
+_P_TEXT = [
+    "email", "full_name", "education", "work_summary", "experience_summary", "experience_level",
+    "location", "current_country", "current_city", "user_region", "bucket", "country",
+    "base_resume_text", "current_salary",
+]
+_P_ARR = [
+    "skills", "work_preference", "job_type", "preferred_workspaces", "preferred_employment_types",
+    "preferred_locations", "target_countries", "excluded_companies", "preferred_titles",
+    "dismissed_target_roles", "dismissed_skipped_roles",
+]
+_P_JSON = ["auto_apply_profile"]
+_P_WRITE: dict[str, str] = {
+    **{c: "" for c in _P_TEXT},
+    **{c: "::text[]" for c in _P_ARR},
+    **{c: "::jsonb" for c in _P_JSON},
+}
+_P_READ = (
+    ["id", "created_at", "updated_at", "beta_access", "embedding_model", "embedding_text_hash",
+     "embedding_sparse_model", "snapshot_key", "snapshot_made"]
+    + list(_P_WRITE)
+)
+
+
+class ProfileIn(BaseModel):
+    data: dict
+
+
+@app.get("/me/profile")
+async def get_my_profile(request: Request):
+    uid = uuid.UUID(_user_from_bearer(request)["sub"])
+    rate_limit(f"profile-get:{uid}", 120, 300)
+    row = await pool.fetchrow(f"select {', '.join(_P_READ)} from public.profiles where id = $1", uid)
+    if row is None:
+        return {"profile": None}
+    out = dict(row)
+    for c in _P_JSON:
+        if isinstance(out.get(c), str):
+            out[c] = _json.loads(out[c])
+    return {"profile": out}
+
+
+@app.post("/me/profile")
+async def save_my_profile(body: ProfileIn, request: Request):
+    uid = uuid.UUID(_user_from_bearer(request)["sub"])
+    rate_limit(f"profile-save:{uid}", 60, 300)
+    bad = [k for k in body.data if k not in _P_WRITE]
+    if bad:
+        raise HTTPException(400, f"Field not allowed: {', '.join(bad)}")
+    if not body.data:
+        return {"ok": True}
+    if len(_json.dumps(body.data)) > 500_000:
+        raise HTTPException(413, "Too large")
+    cols, ph, vals = [], [], []
+    for k, v in body.data.items():
+        if k in _P_JSON:
+            v = _json.dumps(v)
+        elif k in _P_ARR and v is not None and not isinstance(v, list):
+            raise HTTPException(400, f"{k} must be a list")
+        vals.append(v)
+        cols.append(k)
+        ph.append(f"${len(vals) + 1}{_P_WRITE[k]}")
+    sets = ", ".join(f"{c} = excluded.{c}" for c in cols)
+    await pool.execute(
+        f"insert into public.profiles (id, {', '.join(cols)}) values ($1, {', '.join(ph)}) "
+        f"on conflict (id) do update set {sets}, updated_at = now()",
+        uid, *vals,
+    )
+    return {"ok": True}
