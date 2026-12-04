@@ -853,19 +853,150 @@ async def post_taps(body: TapsBody, request: Request):
                 failed.append(t.id)
     return {"done": done, "failed": failed}
 
-@app.get("/me/activity")
-async def my_activity(request: Request, since: str = ""):
+# --- /me/embed-profile and /me/create-snapshot: ports of the two Supabase edge functions ---
+MODAL_SPARSE_URL = os.environ.get("MODAL_SPARSE_URL", "")
+MODAL_MATCHER_URL = os.environ.get("MODAL_MATCHER_URL", "")
+MODAL_KEY = os.environ.get("MODAL_KEY", "")
+MODAL_SECRET = os.environ.get("MODAL_SECRET", "")
+SPARSE_TAG = "bge-m3-sparse-v2"
+
+
+class FnIn(BaseModel):
+    profile: dict | None = None
+    force: bool = False
+    check: bool = False
+    snapshot_key: str | None = None
+
+
+_fn_locks: dict[tuple, asyncio.Lock] = {}
+
+
+def _lock_for(key: tuple) -> asyncio.Lock:
+    return _fn_locks.setdefault(key, asyncio.Lock())
+
+
+def _jload(v):
+    return _json.loads(v) if isinstance(v, str) else v
+
+
+def _modal_headers() -> dict:
+    return {"Content-Type": "application/json", "Modal-Key": MODAL_KEY, "Modal-Secret": MODAL_SECRET}
+
+
+def _squash(parts: list) -> str:
+    return " ".join(". ".join(str(p) for p in parts if p).split())
+
+
+def _embed_text(p: dict) -> str:
+    return _squash([", ".join(str(s) for s in (p.get("skills") or [])), p.get("work_summary"), p.get("education")])
+
+
+def _snapshot_text(p: dict) -> str:
+    roles = p.get("preferred_titles") if isinstance(p.get("preferred_titles"), list) else []
+    aap = p.get("auto_apply_profile") if isinstance(p.get("auto_apply_profile"), dict) else {}
+    pri = aap.get("priority_skills") if isinstance(aap.get("priority_skills"), list) else []
+    return _squash([
+        ("Target roles: " + ", ".join(str(r) for r in roles)) if roles else "",
+        ("Priority skills: " + ", ".join(str(s) for s in pri)) if pri else "",
+        ", ".join(str(s) for s in (p.get("skills") or [])),
+        p.get("experience_summary"),
+        p.get("work_summary"),
+        p.get("education"),
+    ])
+
+
+@app.post("/me/embed-profile")
+async def me_embed_profile(body: FnIn, request: Request):
     uid = uuid.UUID(_user_from_bearer(request)["sub"])
-    rate_limit(f"activity:{uid}", 30, 300)
-    try:
-        ts = datetime.fromisoformat(since.replace("Z", "+00:00"))
-        if ts.tzinfo is None:
-            ts = ts.replace(tzinfo=timezone.utc)
-    except Exception:
-        ts = datetime.now(timezone.utc) - timedelta(days=7)
-    rows = await pool.fetch(
-        "select updated_at, status from public.job_interactions "
-        "where user_id = $1 and status in ('approved', 'rejected') and updated_at >= $2 limit 2000",
-        uid, ts,
-    )
-    return {"events": [{"updated_at": r["updated_at"].isoformat(), "status": r["status"]} for r in rows]}
+    rate_limit(f"embed:{uid}", 30, 3600)
+    async with _lock_for((uid, "embed")):
+        row = await pool.fetchrow(
+            "select skills, work_summary, education, embedding_text_hash, embedding_sparse, embedding_sparse_model "
+            "from public.profiles where id = $1", uid)
+        if row is None:
+            raise HTTPException(404, "profile row not found")
+        row = dict(row)
+        sp = _jload(row["embedding_sparse"]) or {}
+        text = _embed_text(body.profile or row)
+        if not text:
+            return {"success": False, "message": "No embeddable profile text"}
+        h = hashlib.sha256(text.encode()).hexdigest()
+        current = (
+            len(sp.get("i") or []) > 0
+            and row["embedding_sparse_model"] == SPARSE_TAG
+            and row["embedding_text_hash"] == h
+        )
+        if current and not body.force:
+            return {"success": True, "cached": True} if body.check else {"success": True, "sparse": sp, "cached": True}
+        if not MODAL_SPARSE_URL:
+            raise HTTPException(503, "Embedding is not configured")
+        try:
+            async with httpx.AsyncClient(timeout=140) as c:
+                r = await c.post(MODAL_SPARSE_URL, headers=_modal_headers(), json={"text": text, "max_length": 8192})
+        except Exception:
+            log.exception("modal sparse call failed")
+            raise HTTPException(502, "Sparse embedding failed")
+        if r.status_code != 200:
+            log.error("modal sparse HTTP %s", r.status_code)
+            raise HTTPException(502, "Sparse embedding failed")
+        m = r.json()
+        idx, vals = m.get("indices"), m.get("values")
+        if not (isinstance(idx, list) and isinstance(vals, list) and idx and len(idx) == len(vals)):
+            raise HTTPException(502, "Sparse embedding produced no terms")
+        sparse = {"i": idx, "v": vals}
+        await pool.execute(
+            "update public.profiles set embedding_sparse = $2::jsonb, embedding_sparse_model = $3, "
+            "embedding_text_hash = $4, embedding = null, embedding_model = null, updated_at = now() where id = $1",
+            uid, _json.dumps(sparse), SPARSE_TAG, h,
+        )
+        return {"success": True, "sparse": sparse, "cached": False}
+
+
+@app.post("/me/create-snapshot")
+async def me_create_snapshot(body: FnIn, request: Request):
+    uid = uuid.UUID(_user_from_bearer(request)["sub"])
+    rate_limit(f"snap:{uid}", 30, 3600)
+    async with _lock_for((uid, "snap")):
+        row = await pool.fetchrow(
+            "select skills, preferred_titles, experience_summary, work_summary, education, auto_apply_profile, "
+            "snapshot_key, snapshot_made from public.profiles where id = $1", uid)
+        if row is None:
+            raise HTTPException(404, "profile row not found")
+        row = dict(row)
+        row["auto_apply_profile"] = _jload(row["auto_apply_profile"])
+        if not body.force and row["snapshot_key"] and not body.snapshot_key:
+            return {"success": True, "user_id": str(uid), "key": row["snapshot_key"],
+                    "made": row["snapshot_made"], "cached": True}
+        text = _snapshot_text(body.profile or row)
+        if not text:
+            raise HTTPException(400, "No embeddable profile text")
+        if not MODAL_MATCHER_URL:
+            raise HTTPException(503, "Snapshots are not configured")
+        payload: dict = {"text": text, "write": True}
+        if body.snapshot_key:
+            payload["snapshot_key"] = body.snapshot_key
+        try:
+            async with httpx.AsyncClient(timeout=180) as c:
+                r = await c.post(MODAL_MATCHER_URL, headers=_modal_headers(), json=payload)
+        except Exception:
+            log.exception("modal matcher call failed")
+            raise HTTPException(502, "Snapshot creation failed")
+        if r.status_code != 200:
+            log.error("modal matcher HTTP %s %s", r.status_code, r.text[:300])
+            raise HTTPException(502, "Snapshot creation failed")
+        result = r.json()
+        if result.get("error"):
+            log.error("modal matcher error: %s", result["error"])
+            raise HTTPException(502, "Snapshot creation failed")
+        if not result.get("key"):
+            raise HTTPException(502, "Modal returned no snapshot key")
+        made = result.get("made") or int(time.time())
+        await pool.execute(
+            "update public.profiles set snapshot_key = $2, snapshot_made = $3, updated_at = now() where id = $1",
+            uid, result["key"], made,
+        )
+        return {
+            "success": True, "user_id": str(uid), "key": result["key"], "made": made,
+            "count": result.get("count"), "pool": result.get("pool"),
+            "dead_through": result.get("dead_through"), "ms": result.get("ms"), "cached": False,
+        }
