@@ -852,3 +852,20 @@ async def post_taps(body: TapsBody, request: Request):
                 log.exception("tap failed: %s", t.kind)
                 failed.append(t.id)
     return {"done": done, "failed": failed}
+
+@app.get("/me/activity")
+async def my_activity(request: Request, since: str = ""):
+    uid = uuid.UUID(_user_from_bearer(request)["sub"])
+    rate_limit(f"activity:{uid}", 30, 300)
+    try:
+        ts = datetime.fromisoformat(since.replace("Z", "+00:00"))
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+    except Exception:
+        ts = datetime.now(timezone.utc) - timedelta(days=7)
+    rows = await pool.fetch(
+        "select updated_at, status from public.job_interactions "
+        "where user_id = $1 and status in ('approved', 'rejected') and updated_at >= $2 limit 2000",
+        uid, ts,
+    )
+    return {"events": [{"updated_at": r["updated_at"].isoformat(), "status": r["status"]} for r in rows]}
