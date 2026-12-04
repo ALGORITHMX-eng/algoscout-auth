@@ -1000,3 +1000,16 @@ async def me_create_snapshot(body: FnIn, request: Request):
             "count": result.get("count"), "pool": result.get("pool"),
             "dead_through": result.get("dead_through"), "ms": result.get("ms"), "cached": False,
         }
+
+@app.post("/me/delete-account")
+async def me_delete_account(request: Request):
+    uid = uuid.UUID(_user_from_bearer(request)["sub"])
+    rate_limit(f"delete-me:{uid}", 5, 3600)
+    async with _buf_lock:
+        _buffers.pop(uid, None)  # held swipes are dropped with the account
+    async with pool.acquire() as conn, conn.transaction():
+        await conn.execute("delete from public.job_interactions where user_id = $1", uid)
+        await conn.execute("delete from public.bookmarks where user_id = $1", uid)
+        await conn.execute("delete from public.profiles where id = $1", uid)
+        await conn.execute("delete from authx.users where id = $1", uid)  # sessions cascade
+    return {"ok": True}
