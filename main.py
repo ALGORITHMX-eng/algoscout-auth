@@ -312,6 +312,7 @@ async def login(body: Creds, request: Request):
             "password_hash = coalesce($2, password_hash) where id = $1",
             u["id"], new_hash,
         )
+        await _flush_user(u["id"])
         return await issue_session(conn, u["id"], u["email"], full_name=u["full_name"])
 
 
@@ -506,6 +507,7 @@ async def oauth_exchange(body: CodeBody, request: Request):
         if not r:
             raise HTTPException(401, "Invalid or expired code")
         u = await conn.fetchrow("select id, email, full_name from authx.users where id = $1", r["user_id"])
+        await _flush_user(u["id"])
         return await issue_session(conn, u["id"], u["email"], full_name=u["full_name"])
 
 # --- account deletion: called by the delete-account edge function with the user's own token ---
@@ -614,6 +616,17 @@ async def _flush_all(reason: str, older_than: float | None = None) -> None:
         return
     written, failed = await _persist(take)
     print(f"[swipes] {reason} flush: {written} rows written, {failed} failed", flush=True)
+
+
+async def _flush_user(uid: uuid.UUID) -> None:
+    """Writes one user's held swipes now (called when they log in). Never raises, so login can't fail because of it."""
+    try:
+        async with _buf_lock:
+            b = _buffers.pop(uid, None)
+        if b is not None:
+            await _persist([(uid, b)])
+    except Exception:
+        log.exception("login flush failed")
 
 
 async def _flusher() -> None:
