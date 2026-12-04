@@ -1013,3 +1013,203 @@ async def me_delete_account(request: Request):
         await conn.execute("delete from public.profiles where id = $1", uid)
         await conn.execute("delete from authx.users where id = $1", uid)  # sessions cascade
     return {"ok": True}
+
+# --- /me/extract-profile: port of the extract-profile edge function (resume text -> structured profile) ---
+import random
+import re as _re
+
+_MAX_BODY_CHARS = 100_000
+_MAX_INPUT_CHARS = 30_000
+_CALL_TIMEOUT = 15
+_cool_until: dict[str, float] = {}
+
+
+def _load_keys(prefix: str) -> list[str]:
+    out: list[str] = []
+    for name in [prefix] + [f"{prefix}_{i}" for i in range(1, 51)]:
+        k = (os.environ.get(name) or "").strip()
+        if k and k not in out:
+            out.append(k)
+    return out
+
+
+def _providers() -> list[dict]:
+    return [
+        {"name": "groq", "url": "https://api.groq.com/openai/v1/chat/completions",
+         "model": os.environ.get("GROQ_PARSE_MODEL") or "openai/gpt-oss-20b", "keys": _load_keys("GROQ_API_KEY")},
+        {"name": "gemini", "url": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+         "model": os.environ.get("GEMINI_MODEL") or "gemini-3-flash-preview", "keys": _load_keys("GEMINI_API_KEY")},
+    ]
+
+
+async def _call_llm(messages: list, max_tokens: int) -> str:
+    started = time.time()
+    last_err = "no LLM key configured"
+    async with httpx.AsyncClient(timeout=_CALL_TIMEOUT) as client:
+        for p in _providers():
+            now = time.time()
+            ready = [k for k in p["keys"] if _cool_until.get(k, 0) <= now]
+            cooling = [k for k in p["keys"] if _cool_until.get(k, 0) > now]
+            random.shuffle(ready)
+            random.shuffle(cooling)
+            for key in ready + cooling:
+                if time.time() - started > 85:
+                    break
+                label = f"{p['name']} key#{p['keys'].index(key) + 1}"
+                try:
+                    res = await client.post(
+                        p["url"],
+                        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                        json={
+                            "model": p["model"],
+                            "max_tokens": max(max_tokens, 8000) if p["name"] == "gemini" else max_tokens,
+                            "reasoning_effort": (os.environ.get("GEMINI_REASONING") or "minimal") if p["name"] == "gemini"
+                                                else (os.environ.get("GROQ_REASONING") or "low"),
+                            "response_format": {"type": "json_object"},
+                            "messages": messages,
+                        },
+                    )
+                except Exception as e:
+                    last_err = f"{label} threw: {e}"
+                    log.error("[llm] %s", last_err)
+                    _cool_until[key] = time.time() + 15
+                    continue
+                if res.status_code != 200:
+                    last_err = f"{label} HTTP {res.status_code}: {res.text[:200]}"
+                    log.error("[llm] %s", last_err)
+                    sc = res.status_code
+                    if sc == 429:
+                        try:
+                            wait = float(res.headers.get("retry-after", ""))
+                        except ValueError:
+                            wait = 0
+                        _cool_until[key] = time.time() + (min(wait, 300) if wait > 0 else 60)
+                    elif sc in (401, 403):
+                        _cool_until[key] = time.time() + 3600
+                    elif sc >= 500:
+                        _cool_until[key] = time.time() + 15
+                    elif sc in (400, 404):
+                        break
+                    continue
+                try:
+                    text = res.json()["choices"][0]["message"]["content"]
+                except Exception:
+                    text = None
+                if text:
+                    return str(text)
+                last_err = f"{label} returned empty content"
+    raise RuntimeError(last_err)
+
+
+def _parse_json(text: str) -> dict:
+    try:
+        v = _json.loads(text)
+        return v if isinstance(v, dict) else {}
+    except Exception:
+        pass
+    m = _re.search(r"\{[\s\S]*\}", text)
+    if m:
+        try:
+            v = _json.loads(m.group(0))
+            return v if isinstance(v, dict) else {}
+        except Exception:
+            pass
+    return {}
+
+
+def _decode_text(b64: str) -> str:
+    raw = base64.b64decode(_re.sub(r"^data:[^;]+;base64,", "", b64))
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("latin-1")
+
+
+_EXTRACT_PROMPT = """Extract information from this resume and return ONLY a JSON object with exactly these four fields:
+
+- skills: flat array of individual skill names
+- experience_summary: 2-3 sentences
+- work_summary: complete work history (every job + every project)
+- education: one line (e.g. "B.Sc Computer Science, University of Lagos"), or empty string
+
+Rules:
+
+1. Never invent employers, dates, tools, metrics, or projects. Use only what the resume says.
+2. Never use pronouns (he, she, they, his, her, their). Write in implied first person ("Built retrieval-backed assistants..." not "he built...").
+3. skills:
+   - Flat array only. No category labels ("Software:", "Languages:", "Tools:", etc.).
+   - Split any comma-separated lists into separate items.
+   - Use common job-posting forms (e.g. "RAG" not "Retrieval Augmented Generation").
+   - No version tags as separate skills (e.g. no "ES6+").
+   - Include a skill only if it is specifically evidenced or strongly implied by the resume (tools used, responsibilities held, achievements described).
+   - Do not invent generic soft skills (e.g. "communication", "teamwork", "leadership") unless the resume clearly demonstrates them in a concrete way.
+   - Prefer concrete, matchable skills over vague ones.
+4. work_summary:
+   - One plain-text paragraph per job or project, separated by newlines.
+   - Include role, employer, dates, and what was done/built (tools, results, numbers) exactly as written.
+   - Include every project: name, stack, and what it does.
+   - Do not condense, merge, summarize, or omit anything.
+   - Empty string if none.
+5. experience_summary stays short (2-3 sentences). Do not expand it into a work history.
+6. Return nothing else. No name, contact details, location, links, or years of experience.
+
+Resume:
+__RESUME__"""
+
+
+class ExtractIn(BaseModel):
+    resume_text: str | None = Field(default=None, max_length=200_000)
+    resumeBase64: str | None = Field(default=None, max_length=300_000)
+
+
+@app.post("/me/extract-profile")
+async def me_extract_profile(body: ExtractIn, request: Request):
+    uid = uuid.UUID(_user_from_bearer(request)["sub"])
+    rate_limit(f"extract:{uid}", 10, 3600)
+    text = ""
+    try:
+        if body.resume_text is not None:
+            text = body.resume_text
+        elif body.resumeBase64 is not None:
+            text = _decode_text(body.resumeBase64)
+    except Exception:
+        raise HTTPException(400, "bad_base64")
+    text = text.replace("\r\n", "\n").strip()
+    if not text:
+        raise HTTPException(400, "no_text")
+    if len(text) > _MAX_BODY_CHARS:
+        raise HTTPException(413, "too_large")
+    try:
+        out = await _call_llm(
+            [
+                {"role": "system", "content": "You are a resume parser. Extract structured fields only. Always return valid JSON. No markdown, no explanation."},
+                {"role": "user", "content": _EXTRACT_PROMPT.replace("__RESUME__", text[:_MAX_INPUT_CHARS])},
+            ],
+            4000,
+        )
+    except Exception as e:
+        log.error("[extract-profile] all keys failed: %s", e)
+        raise HTTPException(503, "I couldn't read your resume automatically right now. You can fill it in by hand.")
+    parsed = _parse_json(out)
+    seen: set[str] = set()
+    skills: list[str] = []
+    for s in (parsed.get("skills") if isinstance(parsed.get("skills"), list) else []):
+        s = str(s).strip()
+        if s and s.lower() not in seen:
+            seen.add(s.lower())
+            skills.append(s)
+    skills = skills[:80]
+
+    def _s(v) -> str:
+        return v.strip() if isinstance(v, str) else ""
+
+    return {
+        "success": True,
+        "profile": {
+            "skills": skills,
+            "experience_summary": _s(parsed.get("experience_summary")),
+            "work_summary": _s(parsed.get("work_summary")),
+            "education": _s(parsed.get("education")),
+            "raw_resume_text": text,
+        },
+    }
