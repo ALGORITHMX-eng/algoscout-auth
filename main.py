@@ -1365,3 +1365,11 @@ _DEVICE_COLS = {
     "country", "current_country", "target_countries", "location", "current_city", "preferred_locations",
     "work_preference", "preferred_workspaces", "job_type", "preferred_employment_types", "user_region", "bucket",
 }
+
+# one experience field only: work_summary
+_SYNCED = ["skills", "work_summary", "education", "preferred_titles"]
+for _k in list(_P_WRITE):
+    if _k not in _SYNCED:
+        del _P_WRITE[_k]
+_P_READ = ["id", "updated_at", "snapshot_key", "snapshot_made"] + _SYNCED
+_SYNC_PROFILE_COLS = ", ".join(_P_READ)
