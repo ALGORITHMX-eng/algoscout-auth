@@ -321,35 +321,23 @@ async def login(body: Creds, request: Request):
 @app.post("/auth/refresh")
 async def refresh(body: RefreshBody, request: Request):
     rate_limit(f"refresh:{client_ip(request)}", 120, 300)
-    now = datetime.now(timezone.utc)
-    session = None
-    async with pool.acquire() as conn:
-        async with conn.transaction():
-            t = await conn.fetchrow(
-                "select t.id, t.user_id, t.family_id, t.expires_at, t.revoked_at, u.email, u.full_name "
-                "from authx.refresh_tokens t join authx.users u on u.id = t.user_id "
-                "where t.token_hash = $1 for update of t",
-                sha(body.refresh_token),
-            )
-            if t and t["expires_at"] > now:
-                if t["revoked_at"] is None:
-                    # normal rotation
-                    await conn.execute("update authx.refresh_tokens set revoked_at = now() where id = $1", t["id"])
-                    session = await issue_session(conn, t["user_id"], t["email"], t["family_id"], t["full_name"])
-                elif (now - t["revoked_at"]).total_seconds() <= REUSE_GRACE_SECONDS:
-                    # parallel refresh from another tab/device: allow, do not log anyone out
-                    session = await issue_session(conn, t["user_id"], t["email"], t["family_id"], t["full_name"])
-                else:
-                    # old token replayed after grace: treat as theft, kill the whole family
-                    await conn.execute(
-                        "update authx.refresh_tokens set revoked_at = coalesce(revoked_at, now()) "
-                        "where family_id = $1",
-                        t["family_id"],
-                    )
-    if session is None:
+    # One row per login: the same refresh token keeps working and its expiry moves forward. No new rows.
+    t = await pool.fetchrow(
+        "update authx.refresh_tokens r set expires_at = now() + $2::interval "
+        "from authx.users u "
+        "where r.token_hash = $1 and r.revoked_at is null and r.expires_at > now() and u.id = r.user_id "
+        "returning r.user_id, u.email, u.full_name",
+        sha(body.refresh_token), timedelta(days=REFRESH_TTL_DAYS),
+    )
+    if t is None:
         raise HTTPException(401, "Invalid or expired session")
-    return session
-
+    return {
+        "access_token": make_access_token(t["user_id"], t["email"]),
+        "refresh_token": body.refresh_token,
+        "token_type": "bearer",
+        "expires_in": ACCESS_TTL,
+        "user": {"id": str(t["user_id"]), "email": t["email"], "full_name": t["full_name"]},
+    }
 
 @app.post("/auth/logout")
 async def logout(body: RefreshBody):
@@ -648,55 +636,9 @@ async def _flusher() -> None:
 
 @app.post("/events")
 async def post_events(body: BatchIn, request: Request):
-    claims = _user_from_bearer(request)
-    uid = uuid.UUID(claims["sub"])
-    rate_limit(f"events:{uid}", 120, 300)
-    if not body.items and not body.shown:
-        return {"ok": True, "stored": 0}
-
-    cached = _users.get(uid)
-    if cached is None or time.time() - cached[2] > 600:
-        u = await pool.fetchrow("select user_no, is_test from authx.users where id = $1", uid)
-        if u is None:
-            raise HTTPException(401, "Unknown user")
-        cached = (u["user_no"], u["is_test"], time.time())
-        _users[uid] = cached
-    user_no, is_test = cached[0], cached[1]
-
-    if len(_job_no) > 500_000:
-        _job_no.clear()
-    hashes = {i.j for i in body.items} | set(body.shown)
-    missing = [h for h in hashes if h not in _job_no]
-    if missing:
-        await pool.execute(
-            "insert into analytics.job_ids (hash) select unnest($1::text[]) on conflict (hash) do nothing", missing
-        )
-        for r in await pool.fetch("select hash, no from analytics.job_ids where hash = any($1::text[])", missing):
-            _job_no[r["hash"]] = r["no"]
-
-    to_write: _Buf | None = None
-    async with _buf_lock:
-        if body.id in _seen_ids:
-            return {"ok": True, "stored": 0, "duplicate": True}
-        b = _buffers.get(uid)
-        if b is None:
-            b = _buffers[uid] = _Buf(user_no, is_test, _day())
-        for i in body.items:
-            b.jobs.append(_job_no[i.j])
-            b.meta.append(i.m)
-        for h in body.shown:
-            if len(b.shown) < 600:
-                b.shown.append(_job_no[h])
-        _seen_ids[body.id] = None
-        if len(_seen_ids) > 50_000:
-            for k in list(_seen_ids)[:10_000]:
-                del _seen_ids[k]
-        if len(b.jobs) >= FLUSH_AT:
-            to_write = _buffers.pop(uid)
-    if to_write is not None:
-        await _persist([(uid, to_write)])
-    return {"ok": True, "stored": len(body.items)}
-
+    # Retired: swipes now arrive through /me/taps, the one store. Older app versions still call this, so acknowledge and drop.
+    _user_from_bearer(request)
+    return {"ok": True, "stored": 0}
 
 # --- /me/profile: the browser talks to Render, Render talks to Postgres. No user token ever reaches Supabase. ---
 import json as _json
@@ -770,8 +712,15 @@ async def save_my_profile(body: ProfileIn, request: Request):
     )
     return {"ok": True}
 
-# --- /me/taps: swipes, bookmarks and status changes. The browser sends actions, Render writes them. ---
-_STATUSES = {"pending", "approved", "rejected"}
+# --- /me/taps: the one door for swipes, bookmarks and status changes. ---
+# Render turns each tap into a packed swipe (job number + one number), holds them per user, and writes ONE row to
+# analytics.swipe_batches at 20 swipes, at midnight, at login or at shutdown. /me/sync rebuilds each job's latest
+# status from those packs plus whatever Render still holds, so there are no per-job rows to read back.
+_SW_APPLIED, _SW_SKIPPED, _SW_BOOKMARK, _SW_EXCLUDE, _SW_UNDO, _SW_BM_DEL = 2, 3, 4, 5, 6, 7
+_REASON_BITS = {
+    "role_fit": 1, "other_work": 2, "low_pay": 4, "pay_hidden": 128,
+    "unclear_reqs": 8, "culture": 16, "hours_tz": 32, "location": 64,
+}
 
 
 class TapIn(BaseModel):
@@ -785,75 +734,261 @@ class TapsBody(BaseModel):
     actions: list[TapIn] = Field(max_length=100)
 
 
-_Q_INTERACTION = (
-    "insert into public.job_interactions (user_id, job_id, status, payload) values ($1, $2, $3, $4::jsonb) "
-    "on conflict (user_id, job_id) do update set status = excluded.status, payload = excluded.payload"
-)
-_Q_HIDE = (
-    "insert into public.job_interactions (user_id, job_id, status, payload, applied_hidden) "
-    "values ($1, $2, 'approved', '{}'::jsonb, true) "
-    "on conflict (user_id, job_id) do update set status = 'approved', payload = '{}'::jsonb, applied_hidden = true"
-)
-_Q_BM_ADD = (
-    "insert into public.bookmarks (user_id, job_id, bookmark_type, deleted_at) values ($1, $2, $3, null) "
-    "on conflict (user_id, job_id) do update set bookmark_type = excluded.bookmark_type, deleted_at = null"
-)
-_Q_BM_DEL = (
-    "insert into public.bookmarks (user_id, job_id, deleted_at) values ($1, $2, now()) "
-    "on conflict (user_id, job_id) do update set deleted_at = now()"
-)
+_seen_taps: dict[str, None] = {}   # recent tap ids: a phone retry is acknowledged, never stored twice
 _Q_EXCLUDE = (
     "update public.profiles set excluded_companies = case "
     "when $2::text = any(coalesce(excluded_companies, '{}')) then excluded_companies "
-    "else coalesce(excluded_companies, '{}') || $2::text end where id = $1"
+    "else coalesce(excluded_companies, '{}') || $2::text end, updated_at = now() where id = $1"
 )
 
 
-async def _apply_tap(conn, uid: uuid.UUID, t: TapIn) -> None:
-    p = t.payload
-    if t.kind == "approve":
-        await conn.execute(_Q_INTERACTION, uid, t.job_id, "approved", "{}")
-    elif t.kind == "reject_skip":
-        await conn.execute(_Q_INTERACTION, uid, t.job_id, "rejected", "{}")
-    elif t.kind == "reject_submit":
-        reasons = [str(r)[:40] for r in (p.get("reasons") or [])][:10]
-        await conn.execute(_Q_INTERACTION, uid, t.job_id, "rejected", _json.dumps({"reasons": reasons}))
-    elif t.kind == "reject_exclude":
-        company = str(p.get("company") or "").strip()[:200]
-        if company:
-            await conn.execute(_Q_EXCLUDE, uid, company)
-        await conn.execute(_Q_INTERACTION, uid, t.job_id, "rejected", _json.dumps({"excluded_company": company}))
-    elif t.kind == "status_update":
+def _tap_meta(t: TapIn):
+    """(action, reasons) for the packed number, or None for a tap that is not stored (hide)."""
+    p, k = t.payload, t.kind
+    if k == "approve":
+        return _SW_APPLIED, 0
+    if k == "reject_skip":
+        return _SW_SKIPPED, 0
+    if k == "reject_submit":
+        r = 0
+        raw = p.get("reasons")
+        for code in (raw if isinstance(raw, list) else []):
+            r |= _REASON_BITS.get(str(code)[:40], 0)
+        return _SW_SKIPPED, r
+    if k == "reject_exclude":
+        return _SW_EXCLUDE, 0
+    if k == "bookmark_upsert":
+        return _SW_BOOKMARK, (1 if p.get("type") == "explore" else 2)
+    if k == "bookmark_delete":
+        return _SW_BM_DEL, 0
+    if k == "status_update":
         st = p.get("status") or "pending"
-        if st not in _STATUSES:
-            raise ValueError("bad status")
-        await conn.execute(_Q_INTERACTION, uid, t.job_id, st, "{}")
-    elif t.kind == "applied_hide":
-        await conn.execute(_Q_HIDE, uid, t.job_id)
-    elif t.kind == "bookmark_upsert":
-        bt = p.get("type")
-        await conn.execute(_Q_BM_ADD, uid, t.job_id, bt if bt in ("explore", "later") else None)
-    elif t.kind == "bookmark_delete":
-        await conn.execute(_Q_BM_DEL, uid, t.job_id)
-    else:
-        raise ValueError("unknown kind")
+        if st == "approved":
+            return _SW_APPLIED, 0
+        if st == "rejected":
+            return _SW_SKIPPED, 0
+        if st == "pending":
+            return _SW_UNDO, 0
+        raise ValueError("bad status")
+    if k == "applied_hide":
+        return None
+    raise ValueError("unknown kind")
+
+
+def _pack_meta(action: int, reasons: int, m) -> int:
+    # action 3 bits | reasons 8 | score 6 | slot 6 | seconds 8. The phone may send its own number;
+    # only its score/slot/seconds part is trusted, the action and reasons are rebuilt here.
+    hi = 0
+    if isinstance(m, int) and not isinstance(m, bool) and 0 <= m <= 2_147_483_647:
+        hi = (m >> 11) << 11
+    return action | (reasons << 3) | hi
+
+
+async def _user_info(uid: uuid.UUID) -> tuple:
+    cached = _users.get(uid)
+    if cached is None or time.time() - cached[2] > 600:
+        u = await pool.fetchrow("select user_no, is_test from authx.users where id = $1", uid)
+        if u is None:
+            raise HTTPException(401, "Unknown user")
+        cached = (u["user_no"], u["is_test"], time.time())
+        _users[uid] = cached
+    return cached[0], cached[1]
+
+
+async def _job_numbers(hashes: set) -> dict:
+    if len(_job_no) > 500_000:
+        _job_no.clear()
+    missing = [h for h in hashes if h not in _job_no]
+    if missing:
+        await pool.execute(
+            "insert into analytics.job_ids (hash) select unnest($1::text[]) on conflict (hash) do nothing", missing
+        )
+        for r in await pool.fetch("select hash, no from analytics.job_ids where hash = any($1::text[])", missing):
+            _job_no[r["hash"]] = r["no"]
+    return {h: _job_no[h] for h in hashes if h in _job_no}
 
 
 @app.post("/me/taps")
 async def post_taps(body: TapsBody, request: Request):
     uid = uuid.UUID(_user_from_bearer(request)["sub"])
     rate_limit(f"taps:{uid}", 120, 300)
-    done: list[str] = []
-    failed: list[str] = []
-    async with pool.acquire() as conn:
-        for t in body.actions:
-            try:
-                await _apply_tap(conn, uid, t)
+    user_no, is_test = await _user_info(uid)
+
+    done: list = []
+    failed: list = []
+    good: list = []   # (tap, action, reasons)
+    for t in body.actions:
+        try:
+            am = _tap_meta(t)
+        except Exception:
+            log.warning("tap rejected: %s", t.kind)
+            failed.append(t.id)
+            continue
+        if am is None or t.id in _seen_taps:
+            done.append(t.id)          # a hide, or a retry Render already holds
+            continue
+        if am[0] == _SW_EXCLUDE:
+            company = str(t.payload.get("company") or "").strip()[:200]
+            if company:
+                try:
+                    await pool.execute(_Q_EXCLUDE, uid, company)
+                except Exception:
+                    log.exception("exclude failed")
+                    failed.append(t.id)
+                    continue
+        good.append((t, am[0], am[1]))
+
+    if good:
+        nums = await _job_numbers({t.job_id for t, _, _ in good})
+        to_write = None
+        async with _buf_lock:
+            b = _buffers.get(uid)
+            if b is None:
+                b = _buffers[uid] = _Buf(user_no, is_test, _day())
+            for t, action, reasons in good:
+                if t.id in _seen_taps:
+                    done.append(t.id)
+                    continue
+                n = nums.get(t.job_id)
+                if n is None:
+                    failed.append(t.id)
+                    continue
+                b.jobs.append(n)
+                b.meta.append(_pack_meta(action, reasons, t.payload.get("m")))
+                _seen_taps[t.id] = None
                 done.append(t.id)
-            except Exception:
-                log.exception("tap failed: %s", t.kind)
-                failed.append(t.id)
+            if len(_seen_taps) > 50_000:
+                for k in list(_seen_taps)[:10_000]:
+                    del _seen_taps[k]
+            if len(b.jobs) >= FLUSH_AT:
+                to_write = _buffers.pop(uid)
+        if to_write is not None:
+            await _persist([(uid, to_write)])
     return {"done": done, "failed": failed}
+
+
+# --- /me/sync and /me/activity: the read half. Packs (oldest first) + what Render still holds. ---
+def _parse_since(raw):
+    if not raw:
+        return None
+    try:
+        d = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None  # unreadable cursor: fall back to a full pull
+    return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+
+
+async def _held(uid: uuid.UUID) -> tuple:
+    async with _buf_lock:
+        b = _buffers.get(uid)
+        return (list(b.jobs), list(b.meta)) if b else ([], [])
+
+
+async def _read_packs(user_no: int, since) -> list:
+    if since is None:
+        return await pool.fetch(
+            "select jobs, meta, created_at from analytics.swipe_batches where user_no = $1 order by created_at",
+            user_no)
+    return await pool.fetch(
+        "select jobs, meta, created_at from analytics.swipe_batches "
+        "where user_no = $1 and created_at > $2 order by created_at", user_no, since)
+
+
+async def _replay(user_no: int, uid: uuid.UUID, since) -> tuple:
+    held = await _held(uid)                       # read Render's buffer BEFORE the packs: a flush in between is never missed
+    rows = await _read_packs(user_no, since)
+    steps = [(r["created_at"], list(r["jobs"]), list(r["meta"])) for r in rows]
+    steps.append((datetime.now(timezone.utc), held[0], held[1]))
+    nos = list({n for _, jobs, _ in steps for n in jobs})
+    hashes: dict = {}
+    if nos:
+        for r in await pool.fetch("select no, hash from analytics.job_ids where no = any($1::int[])", nos):
+            hashes[r["no"]] = r["hash"]
+    status: dict = {}
+    bm: dict = {}
+    for ts, jobs, metas in steps:
+        for n, m in zip(jobs, metas):
+            h = hashes.get(n)
+            if h is None:
+                continue
+            a, reasons = m & 7, (m >> 3) & 255
+            if a == _SW_APPLIED:
+                status[h] = ("approved", ts)
+            elif a in (_SW_SKIPPED, _SW_EXCLUDE):
+                status[h] = ("rejected", ts)
+            elif a == _SW_UNDO:
+                status[h] = ("pending", ts)
+            elif a == _SW_BOOKMARK:
+                bm[h] = ("explore" if reasons == 1 else "later", False, ts)
+            elif a == _SW_BM_DEL:
+                bm[h] = ("later", True, ts)
+    return status, bm
+
+
+@app.get("/me/sync")
+async def me_sync(request: Request, since: str | None = None):
+    uid = uuid.UUID(_user_from_bearer(request)["sub"])
+    rate_limit(f"sync:{uid}", 120, 300)
+    cur = _parse_since(since)
+    user_no, _ = await _user_info(uid)
+    now = datetime.now(timezone.utc) - timedelta(seconds=30)   # margin: a pack being written is caught next time
+
+    cols = ", ".join(_P_READ)
+    if cur is None:   # full pull
+        prow = await pool.fetchrow(f"select {cols} from public.profiles where id = $1", uid)
+    else:             # profile only if it changed since the cursor
+        prow = await pool.fetchrow(
+            f"select {cols} from public.profiles where id = $1 and coalesce(updated_at, created_at) > $2", uid, cur)
+
+    status, bm = await _replay(user_no, uid, cur)
+
+    its = []
+    for h, (st, ts) in status.items():
+        if cur is None and st == "pending":
+            continue   # on a full pull "pending" is the same as no row
+        its.append({"job_id": h, "status": st, "updated_at": ts.isoformat()})
+    bms = []
+    for h, (typ, deleted, ts) in bm.items():
+        if cur is None and deleted:
+            continue
+        bms.append({"job_id": h, "bookmark_type": typ, "deleted": deleted})
+
+    profile = None
+    if prow is not None:
+        profile = dict(prow)
+        for c in _P_JSON:
+            if isinstance(profile.get(c), str):
+                profile[c] = _json.loads(profile[c])
+
+    return {"now": now.isoformat(), "profile": profile, "bookmarks": bms, "interactions": its}
+
+
+@app.get("/me/activity")
+async def me_activity(request: Request, since: str | None = None):
+    uid = uuid.UUID(_user_from_bearer(request)["sub"])
+    rate_limit(f"activity:{uid}", 60, 300)
+    user_no, _ = await _user_info(uid)
+    cur = _parse_since(since) or (datetime.now(timezone.utc) - timedelta(days=7))
+    held_jobs, held_meta = await _held(uid)
+    rows = await pool.fetch(
+        "select meta, created_at from analytics.swipe_batches "
+        "where user_no = $1 and created_at >= $2 order by created_at limit 500", user_no, cur)
+    events = []
+
+    def add(m: int, ts) -> None:
+        a = m & 7
+        if a == _SW_APPLIED:
+            events.append({"status": "approved", "updated_at": ts.isoformat()})
+        elif a in (_SW_SKIPPED, _SW_EXCLUDE):
+            events.append({"status": "rejected", "updated_at": ts.isoformat()})
+
+    for r in rows:
+        for m in r["meta"]:
+            add(m, r["created_at"])
+    now = datetime.now(timezone.utc)
+    for m in held_meta:
+        add(m, now)
+    return {"events": events[-1000:]}
 
 # --- /me/embed-profile and /me/create-snapshot: ports of the two Supabase edge functions ---
 MODAL_SPARSE_URL = os.environ.get("MODAL_SPARSE_URL", "")
@@ -1010,10 +1145,15 @@ async def me_delete_account(request: Request):
     async with _buf_lock:
         _buffers.pop(uid, None)  # held swipes are dropped with the account
     async with pool.acquire() as conn, conn.transaction():
-        await conn.execute("delete from public.job_interactions where user_id = $1", uid)
-        await conn.execute("delete from public.bookmarks where user_id = $1", uid)
+        row = await conn.fetchrow("select user_no from authx.users where id = $1", uid)
+        if row is not None:
+            await conn.execute("delete from analytics.swipe_batches where user_no = $1", row["user_no"])
+        for tbl in ("job_interactions", "bookmarks"):   # old tables: skipped once they are dropped
+            if await conn.fetchval("select to_regclass($1) is not null", f"public.{tbl}"):
+                await conn.execute(f"delete from public.{tbl} where user_id = $1", uid)
         await conn.execute("delete from public.profiles where id = $1", uid)
         await conn.execute("delete from authx.users where id = $1", uid)  # sessions cascade
+    _users.pop(uid, None)
     return {"ok": True}
 
 # --- /me/extract-profile: port of the extract-profile edge function (resume text -> structured profile) ---
