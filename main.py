@@ -1360,3 +1360,8 @@ _DEVICE_COLS = {
     "country", "current_country", "target_countries", "location", "current_city", "preferred_locations",
     "work_preference", "preferred_workspaces", "job_type", "preferred_employment_types", "user_region", "bucket",
 }
+
+_DEVICE_COLS = {
+    "country", "current_country", "target_countries", "location", "current_city", "preferred_locations",
+    "work_preference", "preferred_workspaces", "job_type", "preferred_employment_types", "user_region", "bucket",
+}
