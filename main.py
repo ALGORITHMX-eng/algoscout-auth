@@ -677,7 +677,7 @@ async def get_my_profile(request: Request):
     row = await pool.fetchrow(f"select {', '.join(_P_READ)} from public.profiles where id = $1", uid)
     if row is None:
         return {"profile": None}
-    out = dict(row)
+    out = {k: v for k, v in dict(row).items() if k not in _DEVICE_COLS}
     for c in _P_JSON:
         if isinstance(out.get(c), str):
             out[c] = _json.loads(out[c])
@@ -955,7 +955,7 @@ async def me_sync(request: Request, since: str | None = None):
 
     profile = None
     if prow is not None:
-        profile = dict(prow)
+        profile = {k: v for k, v in dict(prow).items() if k not in _DEVICE_COLS}
         for c in _P_JSON:
             if isinstance(profile.get(c), str):
                 profile[c] = _json.loads(profile[c])
@@ -1355,3 +1355,8 @@ async def me_extract_profile(body: ExtractIn, request: Request):
             "raw_resume_text": text,
         },
     }
+
+_DEVICE_COLS = {
+    "country", "current_country", "target_countries", "location", "current_city", "preferred_locations",
+    "work_preference", "preferred_workspaces", "job_type", "preferred_employment_types", "user_region", "bucket",
+}
