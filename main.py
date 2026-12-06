@@ -1390,5 +1390,8 @@ _SYNCED = ["skills", "work_summary", "education", "preferred_titles"]
 for _k in list(_P_WRITE):
     if _k not in _SYNCED:
         del _P_WRITE[_k]
+# accepted on write (onboarding/settings), not sent back on every sync pull
+for _k, _cast in (("full_name", ""), ("email", ""), ("base_resume_text", ""), ("auto_apply_profile", "::jsonb")):
+    _P_WRITE[_k] = _cast
 _P_READ = ["id", "updated_at", "snapshot_key", "snapshot_made"] + _SYNCED
 _SYNC_PROFILE_COLS = ", ".join(_P_READ)
