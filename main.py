@@ -552,6 +552,12 @@ _users: dict[uuid.UUID, tuple[int, bool, float]] = {}   # account id -> (user_no
 _job_no: dict[str, int] = {}                            # job hash -> job number (cache)
 _seen_ids: dict[uuid.UUID, None] = {}                   # recent phone send ids
 _buf_lock = asyncio.Lock()
+_BOOT = datetime.now(timezone.utc)          # anything before this moment is unknown to this process
+_dirty: dict[uuid.UUID, datetime] = {}      # per user: the last time anything /me/sync could return changed
+
+
+def _touch(uid: uuid.UUID) -> None:
+    _dirty[uid] = datetime.now(timezone.utc)
 _INSERT = (
     "insert into analytics.swipe_batches (batch_id, user_no, day, is_test, n, jobs, meta, shown) "
     "values ($1, $2, $3, $4, $5, $6, $7, $8)"
@@ -708,6 +714,7 @@ async def save_my_profile(body: ProfileIn, request: Request):
         f"on conflict (id) do update set {sets}, updated_at = now()",
         uid, *vals,
     )
+    _touch(uid)
     return {"ok": True}
 
 # --- /me/taps: the one door for swipes, bookmarks and status changes. ---
@@ -837,6 +844,7 @@ async def post_taps(body: TapsBody, request: Request):
         good.append((t, am[0], am[1]))
 
     if good:
+        _touch(uid)
         nums = await _job_numbers({t.job_id for t, _, _ in good})
         to_write = None
         async with _buf_lock:
@@ -935,8 +943,12 @@ async def me_sync(request: Request, since: str | None = None):
     uid = uuid.UUID(_user_from_bearer(request)["sub"])
     rate_limit(f"sync:{uid}", 120, 300)
     cur = _parse_since(since)
-    user_no, _ = await _user_info(uid)
     now = datetime.now(timezone.utc) - timedelta(seconds=30)   # margin: a pack being written is caught next time
+    if cur is not None and cur > max(_BOOT, _dirty.get(uid, _BOOT)):
+        # Nothing this user could be sent has changed since their cursor: answer without touching the database.
+        print("[sync] quiet", flush=True)
+        return {"now": now.isoformat(), "profile": None, "bookmarks": [], "interactions": []}
+    user_no, _ = await _user_info(uid)
 
     cols = ", ".join(_P_READ)
     if cur is None:   # full pull
@@ -1091,6 +1103,7 @@ async def me_embed_profile(body: FnIn, request: Request):
             "embedding_text_hash = $4, embedding = null, embedding_model = null, updated_at = now() where id = $1",
             uid, _json.dumps(sparse), SPARSE_TAG, h,
         )
+        _touch(uid)
         return {"success": True, "sparse": sparse, "cached": False}
 
 
@@ -1137,6 +1150,7 @@ async def me_create_snapshot(body: FnIn, request: Request):
             "update public.profiles set snapshot_key = $2, snapshot_made = $3, updated_at = now() where id = $1",
             uid, result["key"], made,
         )
+        _touch(uid)
         return {
             "success": True, "user_id": str(uid), "key": result["key"], "made": made,
             "count": result.get("count"), "pool": result.get("pool"),
