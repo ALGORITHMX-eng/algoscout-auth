@@ -314,7 +314,6 @@ async def login(body: Creds, request: Request):
             "password_hash = coalesce($2, password_hash) where id = $1",
             u["id"], new_hash,
         )
-        await _flush_user(u["id"])
         return await issue_session(conn, u["id"], u["email"], full_name=u["full_name"])
 
 
@@ -497,7 +496,6 @@ async def oauth_exchange(body: CodeBody, request: Request):
         if not r:
             raise HTTPException(401, "Invalid or expired code")
         u = await conn.fetchrow("select id, email, full_name from authx.users where id = $1", r["user_id"])
-        await _flush_user(u["id"])
         return await issue_session(conn, u["id"], u["email"], full_name=u["full_name"])
 
 # --- account deletion: called by the delete-account edge function with the user's own token ---
@@ -853,8 +851,15 @@ async def post_taps(body: TapsBody, request: Request):
                 if n is None:
                     failed.append(t.id)
                     continue
-                b.jobs.append(n)
-                b.meta.append(_pack_meta(action, reasons, t.payload.get("m")))
+                meta = _pack_meta(action, reasons, t.payload.get("m"))
+                is_bm = action in (_SW_BOOKMARK, _SW_BM_DEL)
+                for i in range(len(b.jobs)):
+                    if b.jobs[i] == n and ((b.meta[i] & 7) in (_SW_BOOKMARK, _SW_BM_DEL)) == is_bm:
+                        b.meta[i] = meta   # same job, same kind of action: the newer one replaces it
+                        break
+                else:
+                    b.jobs.append(n)
+                    b.meta.append(meta)
                 _seen_taps[t.id] = None
                 done.append(t.id)
             if len(_seen_taps) > 50_000:
