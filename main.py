@@ -627,7 +627,7 @@ async def _flusher() -> None:
             today = _day()
             if today != last_day:
                 last_day = today
-                await _flush_all("midnight")
+                pass  # no midnight flush: held swipes are written at 20, at login, or at shutdown
             elif MAX_AGE_HOURS > 0:
                 await _flush_all("age", older_than=MAX_AGE_HOURS * 3600)
         except Exception:
