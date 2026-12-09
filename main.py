@@ -158,9 +158,9 @@ async def issue_session(conn, user_id, email: str, family_id=None, full_name=Non
         user_id, family_id or uuid.uuid4(), sha(raw), timedelta(days=REFRESH_TTL_DAYS),
     )
     await conn.execute(
-        "delete from authx.refresh_tokens where user_id = $1 and token_hash not in "
-        "(select token_hash from authx.refresh_tokens where user_id = $1 "
-        "order by expires_at desc limit $2)",
+        "delete from authx.refresh_tokens where user_id = $1 and (revoked_at is not null or token_hash not in "
+        "(select token_hash from authx.refresh_tokens where user_id = $1 and revoked_at is null "
+        "order by expires_at desc limit $2))",
         user_id, MAX_SESSIONS,
     )
     return {
