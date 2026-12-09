@@ -39,6 +39,7 @@ GOOGLE_CLIENT_SECRET = os.environ.get("GOOGLE_CLIENT_SECRET")
 
 ACCESS_TTL = 3600  # seconds
 REFRESH_TTL_DAYS = 30
+MAX_SESSIONS = 5  # newest logins kept per user; the oldest is dropped on the 6th login
 REUSE_GRACE_SECONDS = 10  # lets two tabs/devices refresh at the same time without logging out
 MAX_FAILED = 5
 LOCK_MINUTES = 15
@@ -156,6 +157,12 @@ async def issue_session(conn, user_id, email: str, family_id=None, full_name=Non
         "values ($1, $2, $3, now() + $4::interval)",
         user_id, family_id or uuid.uuid4(), sha(raw), timedelta(days=REFRESH_TTL_DAYS),
     )
+    await conn.execute(
+        "delete from authx.refresh_tokens where user_id = $1 and token_hash not in "
+        "(select token_hash from authx.refresh_tokens where user_id = $1 "
+        "order by expires_at desc limit $2)",
+        user_id, MAX_SESSIONS,
+    )
     return {
         "access_token": make_access_token(user_id, email),
         "refresh_token": raw,
@@ -202,8 +209,10 @@ async def lifespan(_: FastAPI):
     await pool.execute("delete from authx.oauth_states where expires_at < now()")
     await pool.execute("delete from authx.oauth_codes where expires_at < now()")
     flusher = asyncio.create_task(_flusher())
+    cleaner = asyncio.create_task(_cleaner())
     yield
     flusher.cancel()
+    cleaner.cancel()
     await _flush_all("shutdown")
     await pool.close()
 
@@ -621,6 +630,18 @@ async def _flush_user(uid: uuid.UUID) -> None:
             await _persist([(uid, b)])
     except Exception:
         log.exception("login flush failed")
+
+
+async def _cleaner() -> None:
+    while True:
+        await asyncio.sleep(6 * 3600)
+        try:
+            await pool.execute("delete from authx.refresh_tokens where expires_at < now() - interval '1 day' or revoked_at < now() - interval '1 day'")
+            await pool.execute("delete from authx.password_resets where expires_at < now() - interval '1 day'")
+            await pool.execute("delete from authx.oauth_states where expires_at < now()")
+            await pool.execute("delete from authx.oauth_codes where expires_at < now()")
+        except Exception:
+            log.exception("token cleanup failed")
 
 
 async def _flusher() -> None:
