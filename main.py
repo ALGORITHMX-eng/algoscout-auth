@@ -517,7 +517,11 @@ def _user_from_bearer(request: Request) -> dict:
         return jwt.decode(
             token, _private_key.public_key(), algorithms=["RS256"], issuer=ISSUER, audience="authenticated"
         )
-    except jwt.PyJWTError:
+    except jwt.ExpiredSignatureError:
+        print(f"[auth] 401 expired access token ip={client_ip(request)}", flush=True)
+        raise HTTPException(401, "Invalid or expired session")
+    except jwt.PyJWTError as e:
+        print(f"[auth] 401 bad token ({type(e).__name__}) ip={client_ip(request)}", flush=True)
         raise HTTPException(401, "Invalid or expired session")
 
 
@@ -815,6 +819,7 @@ async def _user_info(uid: uuid.UUID) -> tuple:
     if cached is None or time.time() - cached[2] > 600:
         u = await pool.fetchrow("select user_no, is_test from authx.users where id = $1", uid)
         if u is None:
+            print(f"[auth] 401 unknown user {str(uid)[:8]}", flush=True)
             raise HTTPException(401, "Unknown user")
         cached = (u["user_no"], u["is_test"], time.time())
         _users[uid] = cached
